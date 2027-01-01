@@ -72,19 +72,70 @@ def get_gemini_client() -> genai.Client:
     return _gemini_client
 
 
+def _safe_error_text(error: Exception) -> str:
+    """Return a concise, secret-scrubbed error summary for debugging."""
+    import re
+
+    msg = str(error).strip().replace("\n", " ")
+    msg = re.sub(r"AIza[0-9A-Za-z_\-]{20,}", "[REDACTED_KEY]", msg)
+    msg = re.sub(r"key=[^&\s\"']+", "key=[REDACTED]", msg)
+    return msg[:260]
+
+
+def _parse_json_text(raw_text: str) -> dict:
+    """Parse JSON safely even if wrapped in markdown code fences."""
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return json.loads(text)
+
+
 def _supports_temperature(model_name: str) -> bool:
     """Gemini 3.8+ models reject deprecated temperature/top_p/top_k parameters."""
     return model_name.startswith(("gemini-1.", "gemini-2."))
 
 
-def _build_json_config(schema_cls, model_name: str) -> types.GenerateContentConfig:
-    kwargs = {
-        "response_mime_type": "application/json",
-        "response_schema": schema_cls,
-    }
+def _build_json_config(schema_cls, model_name: str, use_schema: bool = True) -> types.GenerateContentConfig:
+    kwargs = {"response_mime_type": "application/json"}
+    if use_schema and schema_cls is not None:
+        kwargs["response_schema"] = schema_cls
     if _supports_temperature(model_name):
         kwargs["temperature"] = 0.2
     return types.GenerateContentConfig(**kwargs)
+
+
+def _generate_structured_json(client: genai.Client, prompt: str, schema_cls, model_name: str):
+    """Try structured response_schema first; fall back to JSON-mode with explicit schema if rejected."""
+    try:
+        response = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=_build_json_config(schema_cls, model_name, use_schema=True),
+        )
+        if not response.text:
+            raise ValueError("Empty response from Gemini.")
+        return schema_cls.model_validate(_parse_json_text(response.text))
+    except Exception as first_error:
+        print(f"Structured schema call failed ({model_name}): {_safe_error_text(first_error)}")
+        schema_hint = json.dumps(schema_cls.model_json_schema())
+        fallback_prompt = (
+            f"{prompt}\n\n"
+            "Return ONLY a single valid JSON object matching this exact JSON Schema (no markdown fences, no commentary):\n"
+            f"{schema_hint}"
+        )
+        response = client.models.generate_content(
+            model=model_name,
+            contents=fallback_prompt,
+            config=_build_json_config(schema_cls, model_name, use_schema=False),
+        )
+        if not response.text:
+            raise ValueError("Empty response from Gemini on JSON fallback.")
+        return schema_cls.model_validate(_parse_json_text(response.text))
 
 
 def _format_brief_markdown(brief: RefinedBriefResponse) -> str:
@@ -201,7 +252,7 @@ Classify findings into the four strict statuses inside `items`:
    - Set `evidence_quote` to the exact vague phrase from the request.
 4. `missing`:
    - Critical project details absent from the request (target users/roles, platform, payments, authentication/security, integrations, budget, timeline, non-functional requirements, success criteria — only when relevant to this project).
-   - Set `evidence_quote` to null.
+   - Set `evidence_quote` to `""`.
 
 Also produce `clarification_questions`:
 - 4 to 7 concise, domain-specific questions linked directly to the `unclear` or `missing` items.
@@ -219,21 +270,20 @@ Additional strict rules:
 """
 
     try:
-        response = client.models.generate_content(
-            model=DEFAULT_MODEL,
-            contents=prompt,
-            config=_build_json_config(RawAnalysisResponse, DEFAULT_MODEL),
+        raw_analysis = _generate_structured_json(
+            client=client,
+            prompt=prompt,
+            schema_cls=RawAnalysisResponse,
+            model_name=DEFAULT_MODEL,
         )
-        if not response.text:
-            raise ValueError("Empty response from Gemini.")
-        raw_analysis = RawAnalysisResponse.model_validate(json.loads(response.text))
     except HTTPException:
         raise
     except Exception as error:
-        print(f"Gemini analysis error ({DEFAULT_MODEL}): {error}")
+        safe_msg = _safe_error_text(error)
+        print(f"Gemini analysis error ({DEFAULT_MODEL}): {safe_msg}")
         raise HTTPException(
             status_code=502,
-            detail="Unable to analyze the project request right now. Please try again in a moment.",
+            detail=f"Gemini ({DEFAULT_MODEL}) error: {safe_msg}",
         )
 
     return validate_and_enrich_analysis(
@@ -334,21 +384,20 @@ Instructions:
 """
 
     try:
-        response = client.models.generate_content(
-            model=DEFAULT_MODEL,
-            contents=prompt,
-            config=_build_json_config(RawProjectBrief, DEFAULT_MODEL),
+        raw_brief = _generate_structured_json(
+            client=client,
+            prompt=prompt,
+            schema_cls=RawProjectBrief,
+            model_name=DEFAULT_MODEL,
         )
-        if not response.text:
-            raise ValueError("Empty response from Gemini.")
-        raw_brief = RawProjectBrief.model_validate(json.loads(response.text))
     except HTTPException:
         raise
     except Exception as error:
-        print(f"Gemini refinement error ({DEFAULT_MODEL}): {error}")
+        safe_msg = _safe_error_text(error)
+        print(f"Gemini refinement error ({DEFAULT_MODEL}): {safe_msg}")
         raise HTTPException(
             status_code=502,
-            detail="Unable to generate the refined project brief right now. Please try again.",
+            detail=f"Gemini ({DEFAULT_MODEL}) error: {safe_msg}",
         )
 
     score_after = compute_post_refinement_score(

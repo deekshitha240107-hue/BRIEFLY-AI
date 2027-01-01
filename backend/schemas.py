@@ -25,10 +25,21 @@ class RawExtractedItem(BaseModel):
     status: RequirementStatus = Field(
         description="Must be one of: explicit, inferred, unclear, missing."
     )
-    evidence_quote: Optional[str] = Field(
-        default=None,
-        description="Exact short verbatim substring copied from the user's request supporting an explicit or unclear item. Null if inferred or missing.",
+    evidence_quote: str = Field(
+        default="",
+        description="Exact short verbatim substring copied from the user's request supporting an explicit or unclear item. Empty string if inferred or missing.",
     )
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def normalize_status(cls, value):
+        cleaned = str(value or "inferred").strip().lower()
+        return cleaned if cleaned in ("explicit", "inferred", "unclear", "missing") else "inferred"
+
+    @field_validator("evidence_quote", mode="before")
+    @classmethod
+    def coerce_quote(cls, value):
+        return "" if value is None else str(value)
 
 
 class RawClarificationQuestion(BaseModel):
@@ -36,14 +47,23 @@ class RawClarificationQuestion(BaseModel):
         description="Concise, specific question resolving a detected ambiguity or missing detail."
     )
     linked_gap: str = Field(
-        description="Exact short label of the unclear or missing requirement/dimension this question resolves."
+        default="Scope",
+        description="Exact short label of the unclear or missing requirement/dimension this question resolves.",
     )
     priority: PriorityLevel = Field(
-        description="high if it impacts scope, architecture, cost, or core workflow; medium if important for usability/delivery; low if polish or nice-to-have."
+        default="medium",
+        description="high if it impacts scope, architecture, cost, or core workflow; medium if important for usability/delivery; low if polish or nice-to-have.",
     )
     why_it_matters: str = Field(
-        description="One short sentence explaining how the answer impacts scope, cost, architecture, or delivery risk."
+        default="",
+        description="One short sentence explaining how the answer impacts scope, cost, architecture, or delivery risk.",
     )
+
+    @field_validator("priority", mode="before")
+    @classmethod
+    def normalize_priority(cls, value):
+        cleaned = str(value or "medium").strip().lower()
+        return cleaned if cleaned in ("high", "medium", "low") else "medium"
 
 
 class RawAnalysisResponse(BaseModel):
