@@ -2,6 +2,7 @@
 import { useState } from 'react'
 import './App.css'
 import { jsPDF } from 'jspdf'
+const API_URL = "https://briefly-ai-backend-id01.onrender.com";
 
 function App() {
   const [idea, setIdea] = useState('')
@@ -20,8 +21,7 @@ function App() {
     setAnswers({})
 
     try {
-      const response = await fetch(
-        'http://127.0.0.1:8000/analyze',
+      const response = await fetch("https://briefly-ai-backend-id01.onrender.com/analyze",
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -48,8 +48,7 @@ function App() {
     setLoading(true)
 
     try {
-      const response = await fetch(
-        'http://127.0.0.1:8000/refine',
+      const response = awaitfetch('https://briefly-ai-backend-id01.onrender.com/refine',
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
