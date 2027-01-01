@@ -10,39 +10,43 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-# Load API key from backend/.env
+# Load API key
 load_dotenv(Path(__file__).with_name(".env"))
 
 API_KEY = os.getenv("GEMINI_API_KEY")
 
 if not API_KEY:
-    raise RuntimeError("GEMINI_API_KEY was not found in backend/.env")
+    raise RuntimeError("GEMINI_API_KEY was not found")
 
 # Connect to Gemini
 client = genai.Client(api_key=API_KEY)
 
+# Create FastAPI application
 app = FastAPI(
     title="BRIEFLY AI",
     description="AI-powered project requirement clarification",
     version="1.0.0"
 )
 
-# Allow React frontend to communicate with FastAPI
+# CORS configuration
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-    "http://localhost:5173",
-    "https://briefly-ai-five.vercel.app"],
-
+        "https://breifly-ai-five.vercel.app",
+        "http://localhost:5173"
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Input model
+
+# Input models
 class RefineRequest(BaseModel):
     idea: str
     answers: dict[str, str]
+
+
 class ProjectRequest(BaseModel):
     idea: str = Field(min_length=10, max_length=5000)
 
@@ -56,6 +60,7 @@ class RequirementAnalysis(BaseModel):
     clarification_questions: list[str]
 
 
+# Home route
 @app.get("/")
 def home():
     return {
@@ -64,11 +69,13 @@ def home():
     }
 
 
+# Health check
 @app.get("/health")
 def health():
     return {"status": "healthy"}
 
 
+# Analyze project
 @app.post("/analyze", response_model=RequirementAnalysis)
 def analyze_project(request: ProjectRequest):
 
@@ -83,34 +90,31 @@ def analyze_project(request: ProjectRequest):
 
     1. Explicit requirements:
        Identify only requirements directly stated by the user.
-       Do not add assumptions.
 
     2. Inferred requirements:
-       Identify reasonable features or needs that may be useful.
-       Clearly treat these as suggestions, not confirmed facts.
+       Identify reasonable useful features or needs.
+       Treat these as suggestions, not confirmed facts.
 
     3. Unclear requirements:
-       Identify statements that are ambiguous or need clarification.
+       Identify ambiguous statements needing clarification.
 
     4. Missing requirements:
-       Identify important project information that the user has
-       not provided, such as target platform, user roles,
-       security, budget, or technical preferences when relevant.
+       Identify important missing information such as
+       target platform, user roles, security, budget,
+       or technical preferences when relevant.
 
     5. Clarification questions:
-        Generate 3 to 5 specific questions based on
-        the unclear and missing requirements.
-        Questions should help the user clarify their
-        project idea.
+       Generate 3 to 5 specific questions based on
+       unclear and missing requirements.
 
-   Avoid questions that the user has already answered.
+    Avoid questions already answered by the user.
 
     Important rules:
     - Analyse the actual description, not a generic project.
-    - Never invent requirements and present them as confirmed.
+    - Never invent requirements as confirmed facts.
     - Do not assume every project needs login, payments, or uploads.
-    - If a category has no relevant items, return an empty list.
-    - Make each item short, specific, and understandable.
+    - Return an empty list if a category has no relevant items.
+    - Keep each item short and understandable.
     """
 
     try:
@@ -127,9 +131,7 @@ def analyze_project(request: ProjectRequest):
         if not response.text:
             raise ValueError("Gemini returned an empty response")
 
-        result = json.loads(response.text)
-
-        return result
+        return json.loads(response.text)
 
     except Exception as error:
         print("Gemini analysis error:", str(error))
@@ -137,6 +139,9 @@ def analyze_project(request: ProjectRequest):
             status_code=502,
             detail="Unable to analyse the project using Gemini. Please try again."
         )
+
+
+# Refine project
 @app.post("/refine")
 def refine_project(request: RefineRequest):
 
@@ -153,8 +158,8 @@ def refine_project(request: RefineRequest):
     User's clarification answers:
     {answers_text}
 
-    Create a refined and detailed project brief using the original idea
-    and the user's answers.
+    Create a refined and detailed project brief using
+    the original idea and user's answers.
 
     Include:
     1. Project Overview
@@ -173,6 +178,9 @@ def refine_project(request: RefineRequest):
             model="gemini-3.8-flash",
             contents=prompt
         )
+
+        if not response.text:
+            raise ValueError("Gemini returned an empty response")
 
         return {
             "refined_brief": response.text
