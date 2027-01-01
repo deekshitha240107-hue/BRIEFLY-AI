@@ -110,3 +110,9 @@ npm run dev
 - **Human-in-the-loop review**: Confirm, edit, reject, or manually add requirements before generating the brief; defer questions to keep them visibly tracked as unresolved.
 - **Traceable brief & PDF export**: Generates structured sections with a *DRAFT — Pending Human Approval* banner, clarity score before/after delta, decision log, server-side ReportLab PDF export (`/export-pdf`) with instant client-side jsPDF fallback, and Markdown export.
 - **Optional Supabase schema**: Browser `localStorage` works with zero setup; run `backend/supabase_schema.sql` whenever you want cloud database persistence.
+
+
+## Team memebers
+Guntuboina Deekshitha -Team lead / product and problem analysis ,Coordinate work, finalise scope, review requirements and manage submission.
+Gudivada Sanjana-Frontend and UI/UX Build request input, analysis dashboard, question interface and brief preview.
+Iskella Sai Samyukhtha-Backend and database,Build FastAPI endpoints, data models, persistence and PDF workflow.
