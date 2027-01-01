@@ -40,6 +40,13 @@ else:
 load_dotenv(Path(__file__).with_name(".env"))
 
 DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+_default_fallbacks = "gemini-3.5-flash-lite,gemini-3.6-flash"
+FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv("GEMINI_FALLBACK_MODELS", _default_fallbacks).split(",")
+    if m.strip()
+]
+MODEL_CANDIDATES = list(dict.fromkeys([DEFAULT_MODEL] + FALLBACK_MODELS))
 ALLOW_VERCEL_PREVIEWS = os.getenv("ALLOW_VERCEL_PREVIEWS", "true").lower() == "true"
 
 # Parse comma-separated CORS origins from env, with sensible defaults
@@ -109,8 +116,26 @@ def _build_json_config(schema_cls, model_name: str, use_schema: bool = True) -> 
     return types.GenerateContentConfig(**kwargs)
 
 
-def _generate_structured_json(client: genai.Client, prompt: str, schema_cls, model_name: str):
-    """Try structured response_schema first; fall back to JSON-mode with explicit schema if rejected."""
+def _is_retryable_model_error(error: Exception) -> bool:
+    """Return True for per-model quota, overload, or unavailable errors worth failing over."""
+    upper = str(error).upper()
+    return any(
+        token in upper
+        for token in (
+            "429",
+            "RESOURCE_EXHAUSTED",
+            "QUOTA",
+            "503",
+            "UNAVAILABLE",
+            "OVERLOADED",
+            "NOT_FOUND",
+            "404",
+        )
+    )
+
+
+def _generate_with_single_model(client: genai.Client, prompt: str, schema_cls, model_name: str):
+    """Try structured response_schema first; fall back to JSON-mode on schema rejection (not quota errors)."""
     try:
         response = client.models.generate_content(
             model=model_name,
@@ -121,6 +146,8 @@ def _generate_structured_json(client: genai.Client, prompt: str, schema_cls, mod
             raise ValueError("Empty response from Gemini.")
         return schema_cls.model_validate(_parse_json_text(response.text))
     except Exception as first_error:
+        if _is_retryable_model_error(first_error):
+            raise
         print(f"Structured schema call failed ({model_name}): {_safe_error_text(first_error)}")
         schema_hint = json.dumps(schema_cls.model_json_schema())
         fallback_prompt = (
@@ -136,6 +163,23 @@ def _generate_structured_json(client: genai.Client, prompt: str, schema_cls, mod
         if not response.text:
             raise ValueError("Empty response from Gemini on JSON fallback.")
         return schema_cls.model_validate(_parse_json_text(response.text))
+
+
+def _generate_structured_json(client: genai.Client, prompt: str, schema_cls, model_name: str):
+    """Call primary model, failing over through MODEL_CANDIDATES on 429/503/unavailable errors."""
+    candidates = list(dict.fromkeys([model_name] + MODEL_CANDIDATES))
+    last_error: Optional[Exception] = None
+    for candidate in candidates:
+        try:
+            parsed = _generate_with_single_model(client, prompt, schema_cls, candidate)
+            return parsed, candidate
+        except Exception as err:
+            last_error = err
+            print(f"Model {candidate} failed: {_safe_error_text(err)}")
+            if not _is_retryable_model_error(err):
+                raise
+    assert last_error is not None
+    raise last_error
 
 
 def _format_brief_markdown(brief: RefinedBriefResponse) -> str:
@@ -225,6 +269,7 @@ def health():
         "status": "healthy",
         "gemini_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
         "model": DEFAULT_MODEL,
+        "fallback_models": FALLBACK_MODELS,
     }
 
 
@@ -270,7 +315,7 @@ Additional strict rules:
 """
 
     try:
-        raw_analysis = _generate_structured_json(
+        raw_analysis, used_model = _generate_structured_json(
             client=client,
             prompt=prompt,
             schema_cls=RawAnalysisResponse,
@@ -280,16 +325,16 @@ Additional strict rules:
         raise
     except Exception as error:
         safe_msg = _safe_error_text(error)
-        print(f"Gemini analysis error ({DEFAULT_MODEL}): {safe_msg}")
+        print(f"Gemini analysis error ({MODEL_CANDIDATES}): {safe_msg}")
         raise HTTPException(
             status_code=502,
-            detail=f"Gemini ({DEFAULT_MODEL}) error: {safe_msg}",
+            detail=f"Gemini error across {MODEL_CANDIDATES}: {safe_msg}",
         )
 
     return validate_and_enrich_analysis(
         original_text=request.idea,
         raw=raw_analysis,
-        model_used=DEFAULT_MODEL,
+        model_used=used_model,
     )
 
 
@@ -384,7 +429,7 @@ Instructions:
 """
 
     try:
-        raw_brief = _generate_structured_json(
+        raw_brief, used_model = _generate_structured_json(
             client=client,
             prompt=prompt,
             schema_cls=RawProjectBrief,
@@ -394,10 +439,10 @@ Instructions:
         raise
     except Exception as error:
         safe_msg = _safe_error_text(error)
-        print(f"Gemini refinement error ({DEFAULT_MODEL}): {safe_msg}")
+        print(f"Gemini refinement error ({MODEL_CANDIDATES}): {safe_msg}")
         raise HTTPException(
             status_code=502,
-            detail=f"Gemini ({DEFAULT_MODEL}) error: {safe_msg}",
+            detail=f"Gemini error across {MODEL_CANDIDATES}: {safe_msg}",
         )
 
     score_after = compute_post_refinement_score(
@@ -432,7 +477,7 @@ Instructions:
         clarity_score_after=score_after,
         refined_brief_markdown="",
         generated_at=generated_at,
-        model_used=DEFAULT_MODEL,
+        model_used=used_model,
     )
     brief.refined_brief_markdown = _format_brief_markdown(brief)
     return brief
