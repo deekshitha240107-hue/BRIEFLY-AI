@@ -16,7 +16,10 @@ from reportlab.platypus import (
     TableStyle,
 )
 
-from schemas import RefinedBriefResponse
+if __package__:
+    from .schemas import RefinedBriefResponse
+else:
+    from schemas import RefinedBriefResponse
 
 
 NAVY = colors.HexColor("#0b163d")

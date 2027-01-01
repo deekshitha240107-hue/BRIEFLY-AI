@@ -1,17 +1,30 @@
 import re
 from typing import Iterable
 
-from schemas import (
-    AmbiguityFlag,
-    AnalyzedItem,
-    ClarificationQuestion,
-    DimensionCoverage,
-    PriorityLevel,
-    QuestionAnswerInput,
-    RawAnalysisResponse,
-    RequirementAnalysis,
-    ReviewedItemInput,
-)
+if __package__:
+    from .schemas import (
+        AmbiguityFlag,
+        AnalyzedItem,
+        ClarificationQuestion,
+        DimensionCoverage,
+        PriorityLevel,
+        QuestionAnswerInput,
+        RawAnalysisResponse,
+        RequirementAnalysis,
+        ReviewedItemInput,
+    )
+else:
+    from schemas import (
+        AmbiguityFlag,
+        AnalyzedItem,
+        ClarificationQuestion,
+        DimensionCoverage,
+        PriorityLevel,
+        QuestionAnswerInput,
+        RawAnalysisResponse,
+        RequirementAnalysis,
+        ReviewedItemInput,
+    )
 
 # Ambiguous/vague terms flagged deterministically (Proposal Section 5 & 6)
 VAGUE_TERMS: list[tuple[str, str]] = [

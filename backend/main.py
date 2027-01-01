@@ -11,17 +11,30 @@ from fastapi.responses import StreamingResponse
 from google import genai
 from google.genai import types
 
-from pdf_generator import build_brief_pdf
-from schemas import (
-    DecisionLogEntry,
-    ProjectRequest,
-    RawAnalysisResponse,
-    RawProjectBrief,
-    RefinedBriefResponse,
-    RefineRequest,
-    RequirementAnalysis,
-)
-from validator import compute_post_refinement_score, validate_and_enrich_analysis
+if __package__:
+    from .pdf_generator import build_brief_pdf
+    from .schemas import (
+        DecisionLogEntry,
+        ProjectRequest,
+        RawAnalysisResponse,
+        RawProjectBrief,
+        RefinedBriefResponse,
+        RefineRequest,
+        RequirementAnalysis,
+    )
+    from .validator import compute_post_refinement_score, validate_and_enrich_analysis
+else:
+    from pdf_generator import build_brief_pdf
+    from schemas import (
+        DecisionLogEntry,
+        ProjectRequest,
+        RawAnalysisResponse,
+        RawProjectBrief,
+        RefinedBriefResponse,
+        RefineRequest,
+        RequirementAnalysis,
+    )
+    from validator import compute_post_refinement_score, validate_and_enrich_analysis
 
 # Load local .env if present (Render/cloud hosts inject env vars directly)
 load_dotenv(Path(__file__).with_name(".env"))
