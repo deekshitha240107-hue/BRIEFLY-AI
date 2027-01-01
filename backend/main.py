@@ -1,194 +1,396 @@
-
-import os
 import json
+import os
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
-from dotenv import load_dotenv
+from fastapi.responses import StreamingResponse
 from google import genai
 from google.genai import types
 
-# Load API key
+from pdf_generator import build_brief_pdf
+from schemas import (
+    DecisionLogEntry,
+    ProjectRequest,
+    RawAnalysisResponse,
+    RawProjectBrief,
+    RefinedBriefResponse,
+    RefineRequest,
+    RequirementAnalysis,
+)
+from validator import compute_post_refinement_score, validate_and_enrich_analysis
+
+# Load local .env if present (Render/cloud hosts inject env vars directly)
 load_dotenv(Path(__file__).with_name(".env"))
 
-API_KEY = os.getenv("GEMINI_API_KEY")
+DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+ALLOW_VERCEL_PREVIEWS = os.getenv("ALLOW_VERCEL_PREVIEWS", "true").lower() == "true"
 
-if not API_KEY:
-    raise RuntimeError("GEMINI_API_KEY was not found")
+# Parse comma-separated CORS origins from env, with sensible defaults
+_default_origins = [
+    "https://breifly-ai-five.vercel.app",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+_env_origins = [
+    origin.strip().rstrip("/")
+    for origin in os.getenv("ALLOWED_ORIGINS", "").split(",")
+    if origin.strip()
+]
+ALLOWED_ORIGINS = list(dict.fromkeys(_default_origins + _env_origins))
 
-# Connect to Gemini
-client = genai.Client(api_key=API_KEY)
+# Lazy client init so /health still responds cleanly during deploy checks
+_gemini_client: Optional[genai.Client] = None
 
-# Create FastAPI application
+
+def get_gemini_client() -> genai.Client:
+    global _gemini_client
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=503,
+            detail="GEMINI_API_KEY is not configured on the backend server. Add it to your Render environment variables or backend/.env file.",
+        )
+    if _gemini_client is None:
+        _gemini_client = genai.Client(api_key=api_key)
+    return _gemini_client
+
+
+def _supports_temperature(model_name: str) -> bool:
+    """Gemini 3.8+ models reject deprecated temperature/top_p/top_k parameters."""
+    return model_name.startswith(("gemini-1.", "gemini-2."))
+
+
+def _build_json_config(schema_cls, model_name: str) -> types.GenerateContentConfig:
+    kwargs = {
+        "response_mime_type": "application/json",
+        "response_schema": schema_cls,
+    }
+    if _supports_temperature(model_name):
+        kwargs["temperature"] = 0.2
+    return types.GenerateContentConfig(**kwargs)
+
+
+def _format_brief_markdown(brief: RefinedBriefResponse) -> str:
+    def section(title: str, items: list[str], empty: str = "_None specified yet._") -> str:
+        lines = [f"## {title}"]
+        if not items:
+            lines.append(empty)
+        else:
+            lines.extend([f"- {item}" for item in items])
+        return "\n".join(lines)
+
+    parts = [
+        f"# {brief.project_title}",
+        f"> **{brief.status_label}**  ",
+        f"> Clarity Score: {brief.clarity_score_before}/100 → {brief.clarity_score_after}/100  ",
+        f"> Generated: {brief.generated_at}",
+        "",
+        "## 1. Executive Overview",
+        brief.executive_overview,
+        "",
+        section("2. Objectives", brief.objectives),
+        "",
+        section("3. Target Users & Roles", brief.target_users),
+        "",
+        section("4. In-Scope Deliverables", brief.in_scope),
+        "",
+        section("5. Out of Scope / Deferred", brief.out_of_scope, "_No exclusions recorded yet._"),
+        "",
+        section("6. Confirmed Functional Requirements", brief.confirmed_functional_requirements),
+        "",
+        section("7. Non-Functional Considerations", brief.non_functional_considerations),
+        "",
+        section("8. Constraints", brief.constraints),
+        "",
+        section(
+            "9. Assumptions Requiring Approval",
+            brief.assumptions_requiring_approval,
+            "_No unapproved assumptions remaining._",
+        ),
+        "",
+        section(
+            "10. Unresolved Questions & Open Items",
+            brief.unresolved_questions,
+            "_All clarification questions addressed._",
+        ),
+        "",
+        section(
+            "11. Suggested Technology Direction (AI Suggestion — Not Confirmed)",
+            brief.suggested_tech_direction,
+        ),
+        "",
+        section("12. Expected Outcomes & Success Criteria", brief.expected_outcomes),
+    ]
+    return "\n".join(parts)
+
+
 app = FastAPI(
-    title="BRIEFLY AI",
-    description="AI-powered project requirement clarification",
-    version="1.0.0"
+    title="BRIEFLY AI API",
+    description="AI-powered requirement clarification and traceable project brief generation by Team ClarityX.",
+    version="2.0.0",
 )
 
-# CORS configuration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://breifly-ai-five.vercel.app",
-        "http://localhost:5173"
-    ],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=r"https://.*\.vercel\.app" if ALLOW_VERCEL_PREVIEWS else None,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-# Input models
-class RefineRequest(BaseModel):
-    idea: str
-    answers: dict[str, str]
-
-
-class ProjectRequest(BaseModel):
-    idea: str = Field(min_length=10, max_length=5000)
-
-
-# Output model
-class RequirementAnalysis(BaseModel):
-    explicit_requirements: list[str]
-    inferred_requirements: list[str]
-    unclear_requirements: list[str]
-    missing_requirements: list[str]
-    clarification_questions: list[str]
-
-
-# Home route
 @app.get("/")
 def home():
     return {
-        "message": "Welcome to BRIEFLY AI Backend!",
-        "status": "Running successfully"
+        "service": "BRIEFLY AI Backend",
+        "team": "ClarityX",
+        "version": "2.0.0",
+        "status": "running",
+        "endpoints": ["/health", "/analyze", "/refine", "/export-pdf"],
     }
 
 
-# Health check
 @app.get("/health")
 def health():
-    return {"status": "healthy"}
+    return {
+        "status": "healthy",
+        "gemini_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "model": DEFAULT_MODEL,
+    }
 
 
-# Analyze project
 @app.post("/analyze", response_model=RequirementAnalysis)
 def analyze_project(request: ProjectRequest):
+    client = get_gemini_client()
 
     prompt = f"""
-    You are BRIEFLY AI, an expert project requirements analyst.
+You are BRIEFLY AI, a careful software requirements analyst.
+Your core rule: NEVER guess what a client means or present assumptions as confirmed facts.
 
-    Carefully analyse the following project description:
+Analyze this project request:
+\"\"\"{request.idea}\"\"\"
 
-    {request.idea}
+Classify findings into the four strict statuses inside `items`:
+1. `explicit`:
+   - ONLY facts directly stated in the request text.
+   - `evidence_quote` MUST be an exact, short verbatim phrase copied directly from the request text.
+   - If you cannot copy a verbatim supporting phrase, do NOT use `explicit` — use `inferred` instead.
+2. `inferred`:
+   - Plausible suggestions or assumptions the client did NOT state.
+   - Clearly phrase them as suggestions requiring confirmation. Set `evidence_quote` to null.
+3. `unclear`:
+   - Vague, subjective, or ambiguous terms/statements (e.g., "modern", "fast", "easy to use", "scalable", "secure", "like Uber") that need measurable meaning.
+   - Set `evidence_quote` to the exact vague phrase from the request.
+4. `missing`:
+   - Critical project details absent from the request (target users/roles, platform, payments, authentication/security, integrations, budget, timeline, non-functional requirements, success criteria — only when relevant to this project).
+   - Set `evidence_quote` to null.
 
-    Your tasks:
+Also produce `clarification_questions`:
+- 4 to 7 concise, domain-specific questions linked directly to the `unclear` or `missing` items.
+- Do NOT ask questions already answered in the request.
+- Assign `priority`:
+  - `high`: affects scope, core architecture, security, cost, or delivery risk.
+  - `medium`: important for workflows, UX, or integrations.
+  - `low`: nice-to-have or polish details.
+- Include a short `why_it_matters` sentence explaining the impact of answering.
 
-    1. Explicit requirements:
-       Identify only requirements directly stated by the user.
-
-    2. Inferred requirements:
-       Identify reasonable useful features or needs.
-       Treat these as suggestions, not confirmed facts.
-
-    3. Unclear requirements:
-       Identify ambiguous statements needing clarification.
-
-    4. Missing requirements:
-       Identify important missing information such as
-       target platform, user roles, security, budget,
-       or technical preferences when relevant.
-
-    5. Clarification questions:
-       Generate 3 to 5 specific questions based on
-       unclear and missing requirements.
-
-    Avoid questions already answered by the user.
-
-    Important rules:
-    - Analyse the actual description, not a generic project.
-    - Never invent requirements as confirmed facts.
-    - Do not assume every project needs login, payments, or uploads.
-    - Return an empty list if a category has no relevant items.
-    - Keep each item short and understandable.
-    """
+Additional strict rules:
+- Tailor strictly to the user's actual request; do NOT assume every project needs logins, payments, or file uploads unless relevant.
+- Keep titles concise (under 15 words) and understandable to non-technical clients.
+- When the request does not provide evidence, explicitly mark the detail as `missing` rather than inventing it.
+"""
 
     try:
         response = client.models.generate_content(
-            model="gemini-3.8-flash",
+            model=DEFAULT_MODEL,
             contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=RequirementAnalysis,
-                temperature=0.2
-            )
+            config=_build_json_config(RawAnalysisResponse, DEFAULT_MODEL),
         )
-
         if not response.text:
-            raise ValueError("Gemini returned an empty response")
-
-        return json.loads(response.text)
-
+            raise ValueError("Empty response from Gemini.")
+        raw_analysis = RawAnalysisResponse.model_validate(json.loads(response.text))
+    except HTTPException:
+        raise
     except Exception as error:
-        print("Gemini analysis error:", str(error))
+        print(f"Gemini analysis error ({DEFAULT_MODEL}): {error}")
         raise HTTPException(
             status_code=502,
-            detail="Unable to analyse the project using Gemini. Please try again."
+            detail="Unable to analyze the project request right now. Please try again in a moment.",
         )
 
-
-# Refine project
-@app.post("/refine")
-def refine_project(request: RefineRequest):
-
-    answers_text = "\n".join(
-        [f"Question {key}: {value}" for key, value in request.answers.items()]
+    return validate_and_enrich_analysis(
+        original_text=request.idea,
+        raw=raw_analysis,
+        model_used=DEFAULT_MODEL,
     )
 
+
+@app.post("/refine", response_model=RefinedBriefResponse)
+def refine_project(request: RefineRequest):
+    client = get_gemini_client()
+
+    # Collect decision history deterministically from human-review inputs
+    decision_history: list[DecisionLogEntry] = []
+    confirmed_items_text: list[str] = []
+    rejected_items_text: list[str] = []
+    pending_assumptions_text: list[str] = []
+
+    for item in request.reviewed_items:
+        label = f"[{item.category}] {item.title}"
+        if item.detail:
+            label += f" — {item.detail}"
+
+        if item.review_state == "rejected":
+            rejected_items_text.append(label)
+            decision_history.append(
+                DecisionLogEntry(action="Rejected", item=item.title, note="Excluded by reviewer.")
+            )
+        elif item.review_state in ("confirmed", "edited"):
+            confirmed_items_text.append(label)
+            action_label = "Edited & Confirmed" if item.review_state == "edited" else "Confirmed"
+            decision_history.append(
+                DecisionLogEntry(action=action_label, item=item.title, note=f"Approved from {item.status} list.")
+            )
+        elif item.status == "explicit":
+            confirmed_items_text.append(label)
+        elif item.status == "inferred":
+            pending_assumptions_text.append(label)
+
+    # Support both rich `questions` list and legacy `answers` dict
+    qa_lines: list[str] = []
+    unresolved_inputs: list[str] = []
+
+    if request.questions:
+        for q in request.questions:
+            cleaned_answer = q.answer.strip()
+            if q.deferred:
+                unresolved_inputs.append(f"{q.question} (Deferred by reviewer)")
+                decision_history.append(
+                    DecisionLogEntry(action="Deferred", item=q.linked_gap or q.question, note="Kept open for client decision.")
+                )
+            elif cleaned_answer:
+                qa_lines.append(f"- Q ({q.priority} | {q.linked_gap}): {q.question}\n  Answer: {cleaned_answer}")
+                decision_history.append(
+                    DecisionLogEntry(action="Answered", item=q.linked_gap or q.question, note=cleaned_answer)
+                )
+            else:
+                unresolved_inputs.append(q.question)
+    elif request.answers:
+        for key, value in request.answers.items():
+            if str(value).strip():
+                qa_lines.append(f"- Question {key}: {str(value).strip()}")
+                decision_history.append(
+                    DecisionLogEntry(action="Answered", item=f"Question {key}", note=str(value).strip())
+                )
+
     prompt = f"""
-    You are BRIEFLY AI, an expert project analyst.
+You are BRIEFLY AI, creating a traceable, client-ready DRAFT project brief.
+Follow strict honesty rules: NEVER turn unapproved assumptions or unanswered questions into confirmed requirements.
 
-    Original project idea:
-    {request.idea}
+Original project request:
+\"\"\"{request.idea}\"\"\"
 
-    User's clarification answers:
-    {answers_text}
+Project title hint: {request.project_title or "Derive from request"}
 
-    Create a refined and detailed project brief using
-    the original idea and user's answers.
+Confirmed / Approved items (from original explicit text or reviewer confirmation):
+{chr(10).join(f"- {x}" for x in confirmed_items_text) or "- Only facts directly stated in the original request."}
 
-    Include:
-    1. Project Overview
-    2. Objectives
-    3. Target Users
-    4. Functional Requirements
-    5. Non-Functional Requirements
-    6. Suggested Technology Stack
-    7. Expected Outcome
+Rejected / Excluded items (must go into out_of_scope, NOT in_scope):
+{chr(10).join(f"- {x}" for x in rejected_items_text) or "- None"}
 
-    Do not invent information. Clearly label suggestions.
-    """
+Unapproved assumptions still awaiting client confirmation:
+{chr(10).join(f"- {x}" for x in pending_assumptions_text) or "- None"}
+
+Clarification answers provided by the user:
+{chr(10).join(qa_lines) or "- No clarification answers provided yet."}
+
+Unresolved / deferred questions (must remain listed in unresolved_questions):
+{chr(10).join(f"- {x}" for x in unresolved_inputs) or "- None"}
+
+Instructions:
+- Produce structured, crisp, practical bullet points in every list.
+- In `suggested_tech_direction`, clearly prefix each bullet with "Suggestion:" so readers know it is NOT confirmed.
+- Keep `assumptions_requiring_approval` separate from `confirmed_functional_requirements`.
+- Preserve any unresolved or deferred items inside `unresolved_questions`.
+- If a detail (e.g., budget, timeline, target users) was not provided, state clearly that it is pending confirmation rather than inventing a value.
+"""
 
     try:
         response = client.models.generate_content(
-            model="gemini-3.8-flash",
-            contents=prompt
+            model=DEFAULT_MODEL,
+            contents=prompt,
+            config=_build_json_config(RawProjectBrief, DEFAULT_MODEL),
         )
-
         if not response.text:
-            raise ValueError("Gemini returned an empty response")
-
-        return {
-            "refined_brief": response.text
-        }
-
+            raise ValueError("Empty response from Gemini.")
+        raw_brief = RawProjectBrief.model_validate(json.loads(response.text))
+    except HTTPException:
+        raise
     except Exception as error:
-        print("Refinement error:", str(error))
+        print(f"Gemini refinement error ({DEFAULT_MODEL}): {error}")
         raise HTTPException(
             status_code=502,
-            detail="Unable to generate the refined project brief."
+            detail="Unable to generate the refined project brief right now. Please try again.",
         )
+
+    score_after = compute_post_refinement_score(
+        idea=request.idea,
+        reviewed_items=request.reviewed_items,
+        questions=request.questions,
+        initial_score=request.initial_clarity_score,
+    )
+
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    # Ensure deterministic preservation of deferred/unanswered items
+    merged_unresolved = list(dict.fromkeys(raw_brief.unresolved_questions + unresolved_inputs))
+
+    brief = RefinedBriefResponse(
+        status_label="DRAFT — Pending Human Approval",
+        project_title=raw_brief.project_title.strip() or request.project_title or "Project Brief",
+        executive_overview=raw_brief.executive_overview.strip(),
+        objectives=raw_brief.objectives,
+        target_users=raw_brief.target_users,
+        in_scope=raw_brief.in_scope,
+        out_of_scope=raw_brief.out_of_scope,
+        confirmed_functional_requirements=raw_brief.confirmed_functional_requirements,
+        non_functional_considerations=raw_brief.non_functional_considerations,
+        constraints=raw_brief.constraints,
+        assumptions_requiring_approval=raw_brief.assumptions_requiring_approval,
+        unresolved_questions=merged_unresolved,
+        suggested_tech_direction=raw_brief.suggested_tech_direction,
+        expected_outcomes=raw_brief.expected_outcomes,
+        decision_history=decision_history,
+        clarity_score_before=request.initial_clarity_score,
+        clarity_score_after=score_after,
+        refined_brief_markdown="",
+        generated_at=generated_at,
+        model_used=DEFAULT_MODEL,
+    )
+    brief.refined_brief_markdown = _format_brief_markdown(brief)
+    return brief
+
+
+@app.post("/export-pdf")
+def export_brief_pdf(brief: RefinedBriefResponse):
+    try:
+        pdf_stream = build_brief_pdf(brief)
+        safe_filename = "".join(
+            ch if ch.isalnum() or ch in ("-", "_") else "-"
+            for ch in brief.project_title.strip()
+        ).strip("-")[:60] or "BRIEFLY-AI-Project-Brief"
+        return StreamingResponse(
+            pdf_stream,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_filename}.pdf"'
+            },
+        )
+    except Exception as error:
+        print(f"PDF export error: {error}")
+        raise HTTPException(status_code=500, detail="Unable to generate PDF export.")
