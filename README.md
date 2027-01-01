@@ -114,5 +114,7 @@ npm run dev
 
 ## Team memebers
 -**Guntuboina Deekshitha** -Team lead / product and problem analysis ,Coordinate work, finalise scope, review requirements and manage submission.
+
 -**Gudivada Sanjana**-Frontend and UI/UX Build request input, analysis dashboard, question interface and brief preview.
+
 -**Iskella Sai Samyukhtha**-Backend and database,Build FastAPI endpoints, data models, persistence and PDF workflow.
