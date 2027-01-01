@@ -48,7 +48,7 @@ function App() {
     setLoading(true)
 
     try {
-      const response = awaitfetch('https://briefly-ai-backend-id01.onrender.com/refine',
+      const response = await fetch('https://briefly-ai-backend-id01.onrender.com/refine',
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
